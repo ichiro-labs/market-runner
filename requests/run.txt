@@ -1,2 +1,3 @@
 script: adhoc/jobs/hello.sh
 shards: 1
+# 2026-12-28T23:07:12Z 動作確認
