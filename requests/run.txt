@@ -1,0 +1,2 @@
+script: adhoc/jobs/hello.sh
+shards: 1

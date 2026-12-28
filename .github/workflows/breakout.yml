@@ -1,0 +1,55 @@
+name: breakout-tracker
+# 抵抗線ブレイク（52週高値）トラッカー。平日16:00 JSTに開始（GitHubの都合で数分〜数十分遅れることがある）。
+# 17:30 JSTに予備の起動。同じ日の通知は1回だけ（breakout/state/last_notified.txt）。
+on:
+  schedule:
+    - cron: "0 7 * * 1-5"
+    - cron: "30 8 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "通知済みでも送る（テスト用）"
+        default: "0"
+permissions:
+  contents: write
+concurrency:
+  group: breakout-tracker
+  cancel-in-progress: false
+jobs:
+  run:
+    # push での起動は、コミットメッセージに [test-dm] があるときだけ（テスト送信用）
+    if: github.event_name != 'push' || contains(github.event.head_commit.message, '[test-dm]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ichiro-labs/market-dashboard
+          token: ${{ secrets.DATA_REPO_TOKEN }}
+      # 今日の通知が済んでいれば、データ取得の前に止めて利用時間を節約する（予備起動・押し目からの相乗り起動の重複対策）
+      - name: 今日の通知済みチェック
+        id: guard
+        run: |
+          today=$(TZ=Asia/Tokyo date +%F)
+          last=$(cat breakout/state/last_notified.txt 2>/dev/null || true)
+          if [ "${{ github.event_name }}" != "push" ] && [ "${{ github.event.inputs.force }}" != "1" ] && [ "$last" = "$today" ]; then
+            echo "skip=1" >> "$GITHUB_OUTPUT"; echo "$today は通知済み。スキップします"
+          fi
+      - uses: actions/setup-python@v5
+        if: steps.guard.outputs.skip != '1'
+        with: {python-version: "3.12"}
+      - run: pip install yfinance pandas numpy
+        if: steps.guard.outputs.skip != '1'
+      - name: 判定と通知
+        if: steps.guard.outputs.skip != '1'
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          FORCE: ${{ github.event_name == 'push' && '1' || github.event.inputs.force || '0' }}
+        run: python breakout/daily.py > breakout/state/_run.log 2>&1
+      - if: always() && steps.guard.outputs.skip != '1'
+        run: |
+          git config user.name "market-dashboard-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add breakout/state
+          git diff --cached --quiet || git commit -m "breakout: daily $(date +%F)"
+          git pull --rebase -X theirs --autostash origin main && git push

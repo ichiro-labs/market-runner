@@ -1,0 +1,89 @@
+name: run-request
+# 手動・分析用の実行口。requests/run.txt を push すると、非公開リポジトリ側のスクリプトを動かす。
+#   script: adhoc/jobs/<名前>.sh   （非公開リポジトリ内のパス。adhoc/ 配下の .sh だけ受け付ける）
+#   shards: 8                       （任意。分割して並列に動かす数。省略時は1）
+# 出力とログは非公開リポジトリ側にコミットする。このリポジトリのログには中身を出さない。
+on:
+  push:
+    branches: [main]
+    paths: ["requests/run.txt"]
+  workflow_dispatch:
+    inputs:
+      script:
+        description: "非公開リポジトリ内のスクリプト（adhoc/jobs/xxx.sh）"
+        required: true
+      shards:
+        description: "分割数"
+        default: "1"
+permissions:
+  contents: read
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      script: ${{ steps.p.outputs.script }}
+      matrix: ${{ steps.p.outputs.matrix }}
+      nshard: ${{ steps.p.outputs.nshard }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: p
+        env:
+          IN_SCRIPT: ${{ github.event.inputs.script }}
+          IN_SHARDS: ${{ github.event.inputs.shards }}
+        run: |
+          if [ -n "$IN_SCRIPT" ]; then script="$IN_SCRIPT"; n="${IN_SHARDS:-1}"; else
+            script=$(sed -n 's/^script:[[:space:]]*//p' requests/run.txt | head -1 | tr -d '\r')
+            n=$(sed -n 's/^shards:[[:space:]]*//p' requests/run.txt | head -1 | tr -d '\r'); fi
+          n="${n:-1}"
+          echo "$script" | grep -Eq '^adhoc/[A-Za-z0-9_/-]+\.sh$' || { echo "script の書式が不正"; exit 1; }
+          echo "$script" | grep -q '\.\.' && { echo "script の書式が不正"; exit 1; }
+          echo "$n" | grep -Eq '^([1-9]|1[0-6])$' || { echo "shards は1〜16"; exit 1; }
+          echo "script=$script" >> "$GITHUB_OUTPUT"; echo "nshard=$n" >> "$GITHUB_OUTPUT"
+          echo "matrix=$(python3 -c "import json;print(json.dumps(list(range($n))))")" >> "$GITHUB_OUTPUT"
+  run:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ichiro-labs/market-dashboard
+          token: ${{ secrets.DATA_REPO_TOKEN }}
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - name: 実行（ログは非公開リポジトリの adhoc/_runlogs/ へ）
+        env:
+          SCRIPT: ${{ needs.plan.outputs.script }}
+          SHARD: ${{ matrix.shard }}
+          NSHARD: ${{ needs.plan.outputs.nshard }}
+          GOOGLE_SA_JSON: ${{ secrets.GOOGLE_SA_JSON }}
+          PULLBACK_SHEET_ID: ${{ secrets.PULLBACK_SHEET_ID }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          ESTAT_APP_ID: ${{ secrets.ESTAT_APP_ID }}
+          EDINET_API_KEY: ${{ secrets.EDINET_API_KEY }}
+        run: |
+          mkdir -p adhoc/_runlogs
+          name=$(basename "$SCRIPT" .sh)
+          set +e; bash "$SCRIPT" > "adhoc/_runlogs/${name}_${SHARD}.log" 2>&1; rc=$?; set -e
+          echo "rc=$rc" >> "adhoc/_runlogs/${name}_${SHARD}.log"
+          echo "終了コード $rc"
+          echo "RC=$rc" >> "$GITHUB_ENV"
+      - name: 結果を非公開リポジトリへ保存
+        if: always()
+        run: |
+          git config user.name "market-dashboard-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add -A adhoc pullback breakout data 2>/dev/null || true
+          git diff --cached --quiet && exit 0
+          git commit -q -m "run: $(basename "${{ needs.plan.outputs.script }}" .sh) shard ${{ matrix.shard }}"
+          for i in 1 2 3 4 5; do git pull -q --rebase -X theirs origin main && git push -q && exit 0; sleep $((i*7)); done
+          exit 1
+      - if: always()
+        run: '[ "${RC:-1}" = "0" ]'

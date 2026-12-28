@@ -1,0 +1,44 @@
+name: pullback-screening
+
+on:
+  schedule:
+    - cron: "5 21 * * 1-5"   # 予備：火〜土 6:05 JST。本命は GAS の時刻指定（6時台）。同じ日は二度送らない
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pullback
+  cancel-in-progress: false
+
+jobs:
+  screen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ichiro-labs/market-dashboard
+          token: ${{ secrets.DATA_REPO_TOKEN }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install gspread google-auth jpholiday
+      - name: Screen and notify
+        env:
+          GOOGLE_SA_JSON: ${{ secrets.GOOGLE_SA_JSON }}
+          PULLBACK_SHEET_ID: ${{ secrets.PULLBACK_SHEET_ID }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          EVENT: ${{ github.event_name }}
+          DRY: ${{ github.event_name == 'push' && '1' || '0' }}
+          TARGET_DATE: ${{ github.event_name == 'push' && '2026-11-25' || '' }}
+        run: set -o pipefail; python pullback/screen.py > pullback/slack/_screen_run.log 2>&1
+      - name: Commit
+        if: always()
+        run: |
+          git config user.name "market-dashboard-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add -A pullback
+          git diff --cached --quiet || git commit -m "screening: $(TZ=Asia/Tokyo date +%F)"
+          git pull --rebase -X theirs origin main && git push
